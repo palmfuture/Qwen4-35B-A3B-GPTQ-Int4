@@ -10,6 +10,11 @@ This repository contains or refers to work by others:
   (https://github.com/vllm-project/vllm), Copyright the vLLM contributors, Apache License 2.0.
   patches/apply_pcie_patch.sh copies that file out of the vLLM image at build time; no vLLM file is stored here.
 
+- patches/vllm-qwen4-nvfp4-sm86.patch modifies vllm/models/qwen4_exp/nvidia/qsa.py, ops/qsa.py and ops/qsa_nvfp4.py
+  from vLLM as shipped in vllm/vllm-openai:qwen4-x86_64-cu132 (vLLM f247de72), Copyright the vLLM contributors,
+  Apache License 2.0. patches/apply_nvfp4_patch.sh copies those files out of the image at build time; no vLLM file
+  is stored here. bench/nvfp4_unit_test.py and bench/nvfp4_kernel_bench.py call into them.
+
 - bench/needle.py is from https://github.com/tonyd2wild/Qwen4-35B-A3B-RTX3090 (bench/needle.py),
   MIT License, Copyright (c) 2026 Tech2wild (full text: bench/LICENSE-needle-MIT); changed only to turn
   thinking off with chat_template_kwargs.

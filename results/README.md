@@ -42,7 +42,8 @@ Thinking off, 400 output tokens, `bench/speed.py` (n different prompts at once),
   of memory in its verify step.
 - Tried without effect: prefix caching off (+3%), a longer block for the indexer's compressed-key cache (+1%).
 - Not done: an int4 KV cache. vLLM 0.34 has `int4_per_token_head`, but only for its generic Triton attention;
-  Qwen4's sparse-attention kernels take BF16 or FP8.
+  Qwen4's sparse-attention kernels take BF16 or FP8. Qwen4's own NVFP4 KV cache does work here with a patch:
+  section 7.
 
 ## 3. Long context
 
@@ -94,3 +95,29 @@ against 1.38 for the same weights at TP1). At TP4 each card holds 128 of an expe
 
 Thai, English, code, tool calls (Thai prompt, `get_weather` with the city in Thai), thinking on and off, two
 synthetic pictures (shapes and colours, counting bars): all passed on the GPTQ build.
+
+## 7. NVFP4 KV cache (`KV=nvfp4`)
+
+Qwen4 is trained (quantization-aware) for an NVFP4 KV cache: per head and token 128 bytes of E2M1 pairs plus 16
+E4M3 scales, 144 bytes against 256 for FP8. vLLM serves it in its Qwen4 image (`vllm/vllm-openai:qwen4-x86_64-cu132`,
+vLLM f247de72) on sm_89 and newer only; `patches/vllm-qwen4-nvfp4-sm86.patch` adds an sm_86 path (see the main
+README). Same box, 2026-12-04, start.sh flags (500K context, 8 sequences, MTP=1, vision on, util 0.94, chunk 1024).
+
+| KV cache, image | P2P / all-reduce | KV pool | 1 / 4 / 8 requests, tok/s | MTP accepted | 490K needle |
+|---|---|---|---|---|---|
+| FP8, v0.34.0 (start.sh default) | P2P, `AR=pcie` | 572,938 | 131-137 / 305-323 / 496-504 | 75% | 3/3, 233 s |
+| FP8, Qwen4 image | no P2P | 587,002 | 118 / 283 / 461-468 | 75% | 3/3, 230 s |
+| NVFP4, Qwen4 image | no P2P | 916,494-944,329 | 119 / 291 / 458 | 75% | 3/3, 246 s |
+| **NVFP4, Qwen4 image** | **P2P, `AR=pcie`** | **906,185** | **126-134 / 283-307 / 490-492** | 75% | **3/3, 236 s** |
+
+- Pool with chunk 256: FP8 606,918, NVFP4 959,793. With a 524,288-token context: 908,972.
+- Kernel time at the per-card shape (4 query heads, 1 KV head, 2,051 selected tokens a row; one RTX 3060):
+  1,024-row prefill chunk 4.65 ms (BF16 cache 4.28, FP8 2.34); 16 decode rows 114 us (FP8 92); 8 rows 57 us (FP8 47).
+  A first version that interleaved the nibbles in fp32 took 98.6 ms per prefill chunk; the 490K needle took 690 s.
+- Unit test: cache bytes identical to a PyTorch reference; attention within 0.4-0.6% of FP32 and of the stock kernel
+  on a BF16 cache of the same decoded values. [raw/nvfp4/](raw/nvfp4/)
+- Quality, `bench/evalcmp.py` (section 4), NVFP4 against FP8 KV on the same weights and image: NLL +0.006 (Thai
+  +0.006), top-1 agreement 91.2%; against the BF16 reference, top-1 88.5% (FP8 KV: 88.7%). A Thai script-mixing
+  test (768 short stories per sampling setting, thinking off) found no significant difference between the two KV
+  types. These checks ran on our production copy, which has the same quantized weights but an lm_head tuned for
+  Thai that is not published; both KV types used the same weights.

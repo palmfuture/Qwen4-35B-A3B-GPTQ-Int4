@@ -1,0 +1,10 @@
+bench/nvfp4_unit_test.py and bench/nvfp4_kernel_bench.py 20000 on one RTX 3060, vllm/vllm-openai:qwen4-x86_64-cu132 + the patch, 2026-12-04
+device NVIDIA GeForce RTX 3060 (8, 6)
+store: 0 mismatched bytes of 294912 (scales 0)
+attention (physical rows): worst relative max error 3.95e-03 over 6 rows
+attention (block IDs, 12 rows x 2 configs): vs fp32 5.47e-03, vs stock BF16-cache kernel 5.57e-03
+PASS
+NVIDIA GeForce RTX 3060 context 20000
+rows  1024 (prefill config): bf16   4282.6 us  fp8   2343.9 us  nvfp4   4650.0 us
+rows    16 (decode config): bf16     94.7 us  fp8     91.7 us  nvfp4    113.8 us
+rows     8 (decode config): bf16     51.6 us  fp8     46.6 us  nvfp4     56.8 us
