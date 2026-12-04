@@ -1,0 +1,48 @@
+== eval-GPTQ-Int4-experts-g128.json
+  all   (39870 pos): NLL ref 2.8494 this 2.8437 (+-0.0057), |d| 0.4415, top-1 88.73%
+  thai  (13887 pos): NLL ref 2.8221 this 2.8293 (+0.0072), |d| 0.3119, top-1 87.21%
+    agent      NLL ref 4.5163 this 4.4919 (+-0.0245), |d| 0.9050, top-1 85.70%
+    c4         NLL ref 2.4296 this 2.4475 (+0.0179), |d| 0.2267, top-1 88.82%
+    code       NLL ref 0.6277 this 0.6357 (+0.0080), |d| 0.0936, top-1 96.44%
+    math       NLL ref 0.5460 this 0.5410 (+-0.0050), |d| 0.1159, top-1 96.59%
+    thai_qa    NLL ref 3.3483 this 3.3503 (+0.0021), |d| 0.3563, top-1 86.64%
+    thai_wiki  NLL ref 2.4774 this 2.4880 (+0.0106), |d| 0.2829, top-1 87.58%
+    think      NLL ref 0.8585 this 0.8601 (+0.0016), |d| 0.1384, top-1 95.23%
+    tools      NLL ref 5.2333 this 5.1881 (+-0.0451), |d| 0.9627, top-1 82.17%
+    tulu       NLL ref 1.2068 this 1.1980 (+-0.0087), |d| 0.1769, top-1 94.55%
+== eval-GPTQ-Int4-experts-g128-plefp8.json
+  all   (39870 pos): NLL ref 2.8494 this 2.8488 (+-0.0005), |d| 0.4450, top-1 88.86%
+  thai  (13887 pos): NLL ref 2.8221 this 2.8325 (+0.0105), |d| 0.3167, top-1 87.44%
+    agent      NLL ref 4.5163 this 4.5517 (+0.0354), |d| 0.9075, top-1 85.82%
+    c4         NLL ref 2.4296 this 2.4507 (+0.0211), |d| 0.2330, top-1 88.32%
+    code       NLL ref 0.6277 this 0.6375 (+0.0097), |d| 0.0923, top-1 96.69%
+    math       NLL ref 0.5460 this 0.5443 (+-0.0017), |d| 0.1103, top-1 96.93%
+    thai_qa    NLL ref 3.3483 this 3.3549 (+0.0066), |d| 0.3623, top-1 86.90%
+    thai_wiki  NLL ref 2.4774 this 2.4904 (+0.0130), |d| 0.2868, top-1 87.80%
+    think      NLL ref 0.8585 this 0.8503 (+-0.0082), |d| 0.1461, top-1 95.33%
+    tools      NLL ref 5.2333 this 5.1268 (+-0.1065), |d| 0.9704, top-1 82.23%
+    tulu       NLL ref 1.2068 this 1.1956 (+-0.0112), |d| 0.1727, top-1 94.90%
+== eval-RTN-Int4-experts-g128.json
+  all   (39870 pos): NLL ref 2.8494 this 2.8413 (+-0.0080), |d| 0.4832, top-1 87.33%
+  thai  (13887 pos): NLL ref 2.8221 this 2.8605 (+0.0384), |d| 0.3714, top-1 84.87%
+    agent      NLL ref 4.5163 this 4.4153 (+-0.1011), |d| 0.9706, top-1 84.56%
+    c4         NLL ref 2.4296 this 2.4506 (+0.0209), |d| 0.2484, top-1 87.80%
+    code       NLL ref 0.6277 this 0.6374 (+0.0097), |d| 0.0907, top-1 96.12%
+    math       NLL ref 0.5460 this 0.5356 (+-0.0104), |d| 0.1327, top-1 95.98%
+    thai_qa    NLL ref 3.3483 this 3.3848 (+0.0365), |d| 0.4151, top-1 84.28%
+    thai_wiki  NLL ref 2.4774 this 2.5171 (+0.0397), |d| 0.3427, top-1 85.26%
+    think      NLL ref 0.8585 this 0.8606 (+0.0022), |d| 0.1589, top-1 94.46%
+    tools      NLL ref 5.2333 this 5.1975 (+-0.0357), |d| 0.9898, top-1 80.74%
+    tulu       NLL ref 1.2068 this 1.1965 (+-0.0103), |d| 0.2025, top-1 94.28%
+== eval-RTN-Int4-experts-g128-plefp8.json
+  all   (39870 pos): NLL ref 2.8494 this 2.8345 (+-0.0149), |d| 0.4965, top-1 87.25%
+  thai  (13887 pos): NLL ref 2.8221 this 2.8626 (+0.0406), |d| 0.3717, top-1 84.92%
+    agent      NLL ref 4.5163 this 4.3528 (+-0.1635), |d| 1.0030, top-1 84.46%
+    c4         NLL ref 2.4296 this 2.4485 (+0.0189), |d| 0.2501, top-1 87.86%
+    code       NLL ref 0.6277 this 0.6391 (+0.0114), |d| 0.0975, top-1 96.12%
+    math       NLL ref 0.5460 this 0.5376 (+-0.0084), |d| 0.1328, top-1 95.98%
+    thai_qa    NLL ref 3.3483 this 3.3862 (+0.0379), |d| 0.4245, top-1 83.73%
+    thai_wiki  NLL ref 2.4774 this 2.5197 (+0.0423), |d| 0.3371, top-1 85.70%
+    think      NLL ref 0.8585 this 0.8607 (+0.0022), |d| 0.1607, top-1 94.73%
+    tools      NLL ref 5.2333 this 5.2275 (+-0.0058), |d| 1.0401, top-1 80.14%
+    tulu       NLL ref 1.2068 this 1.2081 (+0.0014), |d| 0.2116, top-1 93.74%

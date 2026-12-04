@@ -1,0 +1,184 @@
+--- a/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py
+@@ -8,6 +8,7 @@
+ lives behind a separate wrapper and an opt-in environment variable.
+ """
+ 
++import os
+ from collections.abc import Sequence
+ from contextlib import contextmanager
+ from pathlib import Path
+@@ -54,6 +55,10 @@
+         self.world_size = dist.get_world_size(group)
+         self.rank = dist.get_rank(group)
+         self.workspace: Any | None = None
++        # Second workspace for batches above the largest CUDA Graph size (the
++        # prefill chunks), which run eagerly. Kept apart from the decode one:
++        # FlashInfer's small-batch latency grows with the workspace size.
++        self.prefill_workspace: Any | None = None
+         self.hidden_dim = 0
+         self.dtype: torch.dtype | None = None
+ 
+@@ -92,13 +97,47 @@
+     def initialized(self) -> bool:
+         return not self.disabled and self.workspace is not None
+ 
+-    def setup(
++    def setup(self, **kwargs: Any) -> None:
++        """`_setup`; if the workspace cannot be built (no PCIe peer access,
++        for example after a boot into a driver without it), every rank
++        raises at the same collective and the group falls back to the next
++        all-reduce backend instead of failing the start."""
++        try:
++            # Asked before FlashInfer tries: a refused peer mapping leaves a
++            # CUDA error behind that the next unrelated launch would raise.
++            count = torch.cuda.device_count()
++            if not all(
++                torch.cuda.can_device_access_peer(a, b)
++                for a in range(count)
++                for b in range(count)
++                if a != b
++            ):
++                raise RuntimeError("no CUDA peer access between every pair of GPUs")
++            self._setup(**kwargs)
++        except Exception as e:  # noqa: BLE001
++            logger.warning(
++                "FlashInfer PCIe IPC all-reduce could not be set up (%s: %s); "
++                "falling back to another all-reduce backend.",
++                type(e).__name__,
++                e,
++            )
++            for workspace in (self.workspace, self.prefill_workspace):
++                try:
++                    if workspace is not None:
++                        workspace.destroy()
++                except Exception:  # noqa: BLE001
++                    pass
++            self.workspace = self.prefill_workspace = None
++            self.disabled = True
++
++    def _setup(
+         self,
+         *,
+         hidden_dim: int,
+         dtype: torch.dtype,
+         capture_sizes: Sequence[int],
+         tune_cache: Path,
++        prefill_tokens: int = 0,
+     ) -> None:
+         """Allocate, tune, and prepare the exact graph-capture shapes."""
+         if self.disabled or self.workspace is not None:
+@@ -121,6 +160,19 @@
+             self.disabled = True
+             return
+ 
++        # Capture sizes above the decode range (a graph for the prefill
++        # chunk) belong to the second workspace.
++        small_max = int(os.environ.get("VLLM_PCIE_IPC_AR_SMALL_MAX", "16"))
++        big_batches = tuple(b for b in batches if b > small_max and b > batches[0])
++        batches = tuple(b for b in batches if b not in big_batches)
++        prefill_tokens = max(prefill_tokens, *big_batches, 0)
++        # [qwen4-3060] Cap the eager prefill workspace: tuning one for 1024 tokens (hidden 2048) spun for over ten
++        # minutes at 100% on all four cards, as 512 did on Inkling. Batches above the cap stay on NCCL; 0 = none.
++        cap = os.environ.get("VLLM_PCIE_IPC_AR_PREFILL_MAX")
++        if cap is not None:
++            prefill_tokens = min(prefill_tokens, int(cap))
++            big_batches = tuple(b for b in big_batches if b <= int(cap))
++
+         self.hidden_dim = int(hidden_dim)
+         self.dtype = dtype
+         max_numel = batches[-1] * self.hidden_dim
+@@ -154,6 +206,32 @@
+             dtype,
+             batches[-1],
+         )
++        if prefill_tokens > batches[-1]:
++            prefill = flashinfer_comm.PcieIpcAllReduceWorkspace(
++                group=self.group,
++                max_numel=prefill_tokens * self.hidden_dim,
++                dtype=dtype,
++                tune_cache=str(
++                    tune_cache.with_name(
++                        f"{tune_cache.stem}_prefill_{prefill_tokens}.json"
++                    )
++                ),
++            )
++            self.prefill_workspace = prefill
++            torch.accelerator.synchronize(self.device)
++            prefill.rebind_stream()
++            prefill.tune([self.hidden_dim], dtype=dtype, tune_group=self.tune_group)
++            if big_batches:
++                prefill.prepare(
++                    [(batch, self.hidden_dim) for batch in big_batches], dtype=dtype
++                )
++            torch.accelerator.synchronize(self.device)
++            prefill.rebind_stream()
++            logger.info_once(
++                "Initialized FlashInfer PCIe IPC all-reduce for eager batches "
++                "up to %d tokens.",
++                prefill_tokens,
++            )
+ 
+     def should_use(self, inp: torch.Tensor) -> bool:
+         workspace = self.workspace
+@@ -165,11 +243,20 @@
+             and inp.dim() == 2
+             and inp.shape[1] == self.hidden_dim
+             and inp.dtype == self.dtype
+-            and workspace.supports(inp)
++            and (
++                workspace.supports(inp)
++                or (
++                    self.prefill_workspace is not None
++                    and self.prefill_workspace.supports(inp)
++                )
++            )
+         )
+ 
+     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
+         assert self.workspace is not None
++        if inp.numel() > self.workspace.max_numel:
++            assert self.prefill_workspace is not None
++            return self.prefill_workspace.all_reduce(inp)
+         return self.workspace.all_reduce(inp)
+ 
+     @contextmanager
+@@ -184,19 +271,27 @@
+         # sync makes that assertion explicit before relaxing FlashInfer's
+         # single-stream guard. Captured launches themselves are exempt from the
+         # guard, while capture warmups execute and bind to the capture stream.
++        prefill = self.prefill_workspace
+         torch.accelerator.synchronize(self.device)
+         workspace.rebind_stream()
++        if prefill is not None:
++            prefill.rebind_stream()
+         try:
+             yield
+         finally:
+             torch.accelerator.synchronize(self.device)
+             workspace.rebind_stream()
++            if prefill is not None:
++                prefill.rebind_stream()
+ 
+     def destroy(self) -> None:
+         workspace = self.workspace
+         if workspace is not None:
+             workspace.destroy()
+             self.workspace = None
++        if self.prefill_workspace is not None:
++            self.prefill_workspace.destroy()
++            self.prefill_workspace = None
+ 
+ 
+ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
+@@ -236,4 +331,10 @@
+         dtype=worker.model_config.dtype,
+         capture_sizes=capture_sizes,
+         tune_cache=tune_cache,
++        # VLLM_PCIE_IPC_AR_PREFILL=0 keeps the eager (prefill) batches on NCCL.
++        prefill_tokens=(
++            worker.vllm_config.scheduler_config.max_num_batched_tokens
++            if os.environ.get("VLLM_PCIE_IPC_AR_PREFILL", "1") != "0"
++            else 0
++        ),
+     )

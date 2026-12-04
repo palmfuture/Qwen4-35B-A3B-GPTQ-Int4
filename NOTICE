@@ -1,0 +1,18 @@
+Qwen4-35B-A3B-GPTQ-Int4 (serving scripts, patches and test results)
+Copyright 2026 palmfuture
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains or refers to work by others:
+
+- patches/vllm-0.34-pcie-ipc-allreduce.patch modifies
+  vllm/distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py from vLLM
+  (https://github.com/vllm-project/vllm), Copyright the vLLM contributors, Apache License 2.0.
+  patches/apply_pcie_patch.sh copies that file out of the vLLM image at build time; no vLLM file is stored here.
+
+- bench/needle.py is from https://github.com/tonyd2wild/Qwen4-35B-A3B-RTX3090 (bench/needle.py),
+  MIT License, Copyright (c) 2026 Tech2wild (full text: bench/LICENSE-needle-MIT); changed only to turn
+  thinking off with chat_template_kwargs.
+
+- The model it serves, palmfuture/Qwen4-35B-A3B-GPTQ-Int4, is a quantized derivative of Qwen/Qwen4-35B-A3B
+  by the Qwen team (Alibaba Cloud), Apache License 2.0.
