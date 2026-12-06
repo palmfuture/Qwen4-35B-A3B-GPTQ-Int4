@@ -9,7 +9,7 @@ about 1.6x the KV pool at the same speed.
 
 | | |
 |---|---|
-| Model | [huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) (62 GB: 25 GB model tensors + 41 GB n-gram table) |
+| Model | [huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) (62 GB: 25 GB model tensors + 41 GB n-gram table; there is no `model-00002-of-00008.safetensors`, by design, see below) |
 | This repo | [github.com/palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://github.com/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) |
 | Base model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0) |
 | Hardware tested | 4x RTX 3060 12 GB (sm_86, PCIe, no NVLink), i9-7900X, 32 GB RAM, NVMe, driver 580.173 |
@@ -133,6 +133,14 @@ Caveats:
 
 ## Known limits
 
+- There is no `model-00002-of-00008.safetensors` in the model repo, and that's intentional: `model.safetensors.index.json`
+  is the source of truth and lists all 124,266 tensors without it. GPTQModel's shard 00002 held only the n-gram
+  table merged into one 41 GB tensor; vLLM reads the table as 128 shards, so that file was replaced by Qwen's original
+  shards (`ple-*.safetensors`). The other shard names were kept so existing downloads stay valid.
+- SGLang (not tested by us): leave `--moe-runner-backend` on `auto` (its GPTQ MoE runner asserts it and picks `gptq_marlin`). MTP (NEXTN) does
+  not work on SGLang yet: the MTP layer is BF16 and excluded in `quantize_config.json` (`-:.*mtp.*`), but SGLang's
+  GPTQ-Marlin config builds every fused-MoE layer for INT4 regardless of `dynamic` exclusions (SGLang main,
+  2026-12-06). No config change works around it; run SGLang without speculative decoding.
 - `/v1/systemone`, `/v1/decisions` (501) and `/generative_scoring` (404) are not available for this architecture in vLLM 0.34.
 - `prompt_logprobs` on a long prompt can run a 12 GB card out of memory (full-vocab logits of a 1024-token chunk);
   start a scoring server with `CHUNK=256`.
