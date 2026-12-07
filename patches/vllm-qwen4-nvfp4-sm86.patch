@@ -52,7 +52,15 @@
                  )
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
-@@ -314,6 +314,228 @@
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Qwen4Exp QSA sparse attention and cache updates."""
+ 
++import os
+ from functools import lru_cache
+ 
+ import torch
+@@ -314,6 +315,230 @@
              tl.extra.cuda.gdc_launch_dependents()
  
  
@@ -143,8 +151,10 @@
 +        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 +
 +    HALF: tl.constexpr = HEAD_DIM // 2
++    GROUPS: tl.constexpr = HEAD_DIM // 16
 +    head_offsets = tl.arange(0, BLOCK_M)
 +    half_offsets = tl.arange(0, HALF)
++    group_offsets = tl.arange(0, GROUPS)
 +    column_offsets = tl.arange(0, BLOCK_N)
 +    first_head = kv_head * GROUP_SIZE
 +    head_mask = head_offsets[:, None] < GROUP_SIZE
@@ -203,9 +213,10 @@
 +            + kv_head * stride_k_head
 +        )
 +        k_packed = tl.load(k_rows + half_offsets[:, None], mask=valid[None, :], other=0).to(tl.int32)
-+        k_scale = _e4m3_fp16(
-+            tl.load(k_rows + HALF + half_offsets[:, None] // 8, mask=valid[None, :], other=0)
-+        )
++        # One load per scale byte ([HEAD_DIM/16, BLOCK_N]), widened to the 8 packed bytes it covers in registers:
++        # a load indexed d // 8 issued HALF single-byte loads a column, more than the FP8 row itself.
++        k_scale16 = _e4m3_fp16(tl.load(k_rows + HALF + group_offsets[:, None], mask=valid[None, :], other=0))
++        k_scale = tl.reshape(tl.broadcast_to(k_scale16[:, None, :], (GROUPS, 8, BLOCK_N)), (HALF, BLOCK_N))
 +        scores = tl.dot(q_even, _e2m1_fp16(k_packed & 15) * k_scale)
 +        scores = tl.dot(q_odd, _e2m1_fp16(k_packed >> 4) * k_scale, acc=scores)
 +
@@ -216,9 +227,8 @@
 +            + kv_head * stride_v_head
 +        )
 +        v_packed = tl.load(v_rows + half_offsets[None, :], mask=valid[:, None], other=0).to(tl.int32)
-+        v_scale = _e4m3_fp16(
-+            tl.load(v_rows + HALF + half_offsets[None, :] // 8, mask=valid[:, None], other=0)
-+        )
++        v_scale16 = _e4m3_fp16(tl.load(v_rows + HALF + group_offsets[None, :], mask=valid[:, None], other=0))
++        v_scale = tl.reshape(tl.broadcast_to(v_scale16[:, :, None], (BLOCK_N, GROUPS, 8)), (BLOCK_N, HALF))
 +
 +        scores *= score_scale
 +        scores = tl.where(valid[None, :], scores, -1.0e20)
@@ -281,7 +291,7 @@
  @triton.jit(do_not_specialize=["num_rows"])
  def _qsa_merge_splitk_kernel(
      partial_output_ptr,
-@@ -728,8 +950,10 @@
+@@ -728,8 +953,10 @@
      positions: torch.Tensor | None = None,
      compress_ratio: int = 0,
      valid_counts: torch.Tensor | None = None,
@@ -293,7 +303,7 @@
  
      An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
      below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
-@@ -769,13 +993,19 @@
+@@ -769,13 +996,19 @@
          assert q.device == positions.device and positions.stride(0) == 1
      elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
          raise ValueError("QSA valid counts must be one int32 count per query")
@@ -315,7 +325,7 @@
          assert k_scale is not None and v_scale is not None
          # Host pre-multiply: fold the K dequant scale into the attention scale
          # and pass V's dequant scale as the kernel's output scale.
-@@ -816,7 +1046,7 @@
+@@ -816,7 +1049,7 @@
      if not q.shape[0]:
          return out
  
@@ -324,7 +334,7 @@
          q.shape[0] * k_cache.shape[2], k_cache.dtype
      ):
          assert positions is not None
-@@ -849,6 +1079,7 @@
+@@ -849,6 +1082,7 @@
          positions=positions,
          compress_ratio=compress_ratio,
          valid_counts=valid_counts,
@@ -332,7 +342,7 @@
      )
  
  
-@@ -868,6 +1099,7 @@
+@@ -868,6 +1102,7 @@
      positions: torch.Tensor | None,
      compress_ratio: int,
      valid_counts: torch.Tensor | None,
@@ -340,7 +350,26 @@
  ) -> torch.Tensor:
      """The split-K kernel (and merge) at _select_config's config."""
      is_fp8 = k_cache.dtype != torch.bfloat16
-@@ -906,7 +1138,12 @@
+@@ -886,6 +1121,18 @@
+     block_n, partial_warps, num_tiles, num_splits = _select_config(
+         q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+     )
++    partial_stages = 2
++    _cfg = os.environ.get("QSA_NVFP4_CFG") if nvfp4 and use_prefill_config else None
++    if _cfg:  # [qwen4-sm86] bench_sweep.py: "block_n,warps,stages"
++        block_n, partial_warps, partial_stages = (int(x) for x in _cfg.split(","))
++        num_tiles = triton.cdiv(selection_width, block_n)
++        num_splits = 1
++    elif nvfp4 and use_prefill_config and not (_is_sm120() or _is_sm90() or _is_sm100()):
++        # [qwen4-sm86] NVFP4 prefill on RTX 3060, 1,024 rows: 128 / 4 warps / 1 stage 3.16 ms against the table's
++        # 64 / 2 / 2 4.23 ms at 200K (FP8 3.05 ms); also best at 36K and 490K (bench_sweep.py, 2026-12-06).
++        block_n, partial_warps, partial_stages = 128, 4, 1
++        num_tiles = triton.cdiv(selection_width, block_n)
++        num_splits = 1
+ 
+     # Split=1 writes output directly and compiles out all workspace accesses.
+     if num_splits == 1:
+@@ -906,7 +1153,12 @@
      # Only overlap when a merge kernel follows; single-pass has no consumer to chain.
      use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
      partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
@@ -354,6 +383,15 @@
          q,
          k_cache,
          v_cache,
+@@ -954,7 +1206,7 @@
+         if physical_indices
+         else 0,
+         num_warps=partial_warps,
+-        num_stages=2,
++        num_stages=partial_stages,
+         launch_pdl=use_pdl,
+     )
+     if num_splits == 1:
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
 @@ -20,17 +20,52 @@
@@ -439,4 +477,25 @@
 +        HAS_FP8=current_platform.has_device_capability(89),
          num_warps=4,
      )
+ 
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -525,9 +525,15 @@
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
+-            self.embed_tokens = VocabParallelEmbedding(
+-                self.vocab_size, config.hidden_size
+-            )
++            # serve/qwen4 patch (2026-12-06): hand the token embedding to the weight offloader, as make_layers does
++            # for decoder layers, so `--cpu-offload-params embed_tokens` can hold the table in pinned host memory
++            # (read in place over PCIe, UVA). Without that flag the offloader leaves it on the GPU.
++            from vllm.model_executor.offloader import get_offloader
++
++            self.embed_tokens = get_offloader().wrap_modules(
++                iter([VocabParallelEmbedding(self.vocab_size, config.hidden_size)]),
++                prefix="embed_tokens",
++            )[0]
+         else:
+             self.embed_tokens = PPMissingLayer()
  
