@@ -4,8 +4,12 @@ Scripts, patches and test results for serving
 **[palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4)**, GPTQ INT4 builds of
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), on four 12 GB Ampere cards: **500,000-token context,
 8 requests at once, vision on, MTP speculative decoding**. `start.sh` runs exactly the configuration we serve in
-production: Qwen4's **NVFP4 KV cache** on these sm_86 cards (vLLM's Qwen4 image plus a patch here), prefill CUDA
-graphs and the token embedding in host memory.
+production (`mtp_ak_v2`): Qwen4's **NVFP4 KV cache** on these sm_86 cards, **on-the-fly sm_86 W8A16 dense kernels**
+(hyper-connections, GDN, QSA, `lm_head`, MTP), a multi-threaded C++ PLE reader, a zero-expf fused MTP `lm_head`
+argmax kernel (62,080x less TP=4 `all_gather` traffic), **zero-sync Adaptive `k=1..3` speculative decoding**,
+12 trimmed prefill CUDA graphs + `--long-prefill-token-threshold 272`, token embedding in host memory, a thinking
+repetition loop guard, and `ThaiGuardV2` (default on for `g32-th`). Every branch uses Qwen's native release layout,
+so vLLM uses Qwen's tiktoken tokenizer and native chat encoder (`--trust-remote-code`, the `qwen4` parsers).
 
 | | |
 |---|---|
@@ -24,7 +28,7 @@ Pick one with `CKPT=` (default `main`). Each is a branch of the Hugging Face rep
 | `CKPT` | What it is | Use it when | Size |
 |---|---|---|---|
 | **`main`** | Routed experts GPTQ INT4, **group 32**; the MTP layer's experts INT4 too. Closest to BF16: KL 0.084, top-1 93.2% | You want the best general model. The default. | 66.9 GB |
-| **`g32-th`** | `main` with a **Thai-tuned `lm_head`** that keeps Chinese, Vietnamese and other-script words out of Thai answers (numbers below). Every other tensor is the same as `main` | Your users write Thai. What we serve in production. | 66.9 GB |
+| **`g32-th`** | `main` with the **production `h1` Thai-tuned `lm_head`** (paired with `ThaiGuardV2` by default in `start.sh`). Every other tensor is the same as `main` | Your users write Thai. What we serve in production. | 66.9 GB |
 | `g128` | The first release (2026-12-04): group 128, MTP layer BF16. KL 0.109, top-1 92.0% | You already have it, or want 9% more KV pool (888,659 against 814,432 tokens with `start.sh`'s defaults) | 66.2 GB |
 
 Quality against BF16 (80,189 answer tokens in English, Thai, code, math, tool calls and other languages, thinking
@@ -40,8 +44,10 @@ numbers include the KV format too):
 | KL, code / math / tool calls | 0.032 / 0.020 / 0.025 | 0.024 / 0.015 / 0.018 |
 
 Most of the KL comes from a few tokens where BF16 itself is unsure: where BF16 gives its first choice 95% or more
-(68% of all tokens), `main` picks another token 0.3% of the time. KL was not measured for `g32-th`, whose head
-changes Thai output on purpose.
+(68% of all tokens), `main` picks another token 0.3% of the time. With on-the-fly sm_86 W8A16 (`SM86_W8=1`, INT8 g128 on `HC`, `GDN`, `QSA`, `lm_head` — no disk weights modified),
+mean KL on `main` moves only **+0.0012** (`0.0843 -> 0.0855`, top-1 `93.18% -> 93.02%`) while freeing **0.74 GiB/GPU**
+and speeding up 1-stream decode by +34% to +42%. KL was not measured for `g32-th`, whose head changes Thai output on
+purpose.
 
 Thai: 768 four-sentence stories ("เล่าเรื่องสั้นๆ 4 ประโยคเกี่ยวกับ…"), thinking off, at temperature 1.0 / 0.7:
 
@@ -51,22 +57,27 @@ Thai: 768 four-sentence stories ("เล่าเรื่องสั้นๆ 
 | Vietnamese letters | 95 / 54 | **2 / 0** |
 | Other scripts (Greek, Arabic, Indic, Lao, …) | 29 / 13 | **0 / 0** |
 
-`main` was not run through this test. `g32-th` still writes about one English word (often a function word such as
-"the" or "and") per story at 0.7. Details and a check of `start.sh` with every build: [results/](results/README.md#8-group-32-builds-main-g32-th).
+`main` was not run through this test. With the updated `h1` head + `ThaiGuardV2` (`THAI_GUARD=1`, default for
+`CKPT=g32-th`), English drift in Thai stories drops 90-95% at T0.7 (N=256): **0 English function words**, **0**
+non-Thai or English-sentence stories, **0.39%** glued Latin (1/256), **0.24** English words/story, and **0**
+CJK/Vietnamese/other/U+FFFD. Details: [results/](results/README.md#8-group-32-builds-main-g32-th).
 
 ## Results at a glance
 
-`g32-th` as we serve it, `start.sh`'s defaults plus `AR=pcie MAX_LEN=524288` (`main` has the same tensors except
-`lm_head`):
+`g32-th` as we serve it in production (`mtp_ak_v2`: `start.sh` defaults with `CKPT=g32-th AR=pcie MAX_LEN=524288`;
+`main` has identical tensors except `lm_head`, and `g128` runs the same stack):
 
 | | |
 |---|---|
-| Decode, 1 / 4 / 8 requests | **133 / 322 / 503 tok/s** |
-| Prefill, 36K-token prompt | **~3,490 tok/s** |
-| KV cache pool | **816,937 tokens** (NVFP4 KV, MTP=1) |
-| Longest prompt tested | 490K tokens: 3 of 3 needles found; 565 s to the first token while 8 other streams kept decoding |
-| Checks | tool calls 30/30, JSON mode 18/18, image checks 24/24 |
-| Weights on the GPUs | 6.5 GiB a card; the 20B-parameter n-gram table stays on disk, the token embedding in host RAM |
+| Decode, 1 / 4 / 8 requests (code) | **235 / 456 / 602 tok/s** (Adaptive MTP `k=1..3`) |
+| Decode, 1 / 4 / 8 requests (English) | **162 / 372 / 534 tok/s** |
+| Decode, 1 / 4 / 8 requests (Thai) | **145 / 320 / 484 tok/s** |
+| Solo 36K-token prefill | **3,560 tok/s** (TTFT 10.06 s) |
+| 2-stream decode during 100K prefill | **22.9 tok/s** (max stall **165 ms**, vs 11.5 tok/s / 341 ms without `LP_THRESH=272`) |
+| KV cache pool | **895,027 tokens** (NVFP4 KV, `UTIL=0.875`, free VRAM `358-466 MiB` after boot / `224-332 MiB` after 490K) |
+| Longest prompt tested | **490K tokens** (`489,971` prompt tokens + 8 concurrent streams): **3/3 needles**, TTFT `431.5 s`, concurrent decode `196.6 tok/s`, 0 OOM |
+| Checks & quality | KL vs BF16 **0.0855** (`+0.0012`), top-1 **93.02%**; tools 10/10, JSON 6/6, vision 5/5, loop guard pass, 0 errors |
+| Weights on the GPUs | **5.77 GiB / card** (on-the-fly sm_86 W8A16); 20B n-gram table on disk, token embedding in host RAM |
 
 Older measurements (the `g128` build, FP8 KV cache, stock vLLM 0.34.0): [results/](results/README.md).
 
@@ -83,12 +94,13 @@ CKPT=g32-th DOWNLOAD=1 ./start.sh      # the Thai-tuned build instead
 ./stop.sh                              # stop and remove the container
 ```
 
-The first start pulls `vllm/vllm-openai:qwen4-x86_64-cu132` and builds the patched files
-(`patches/apply_nvfp4_patch.sh`) and compiles kernels, so it takes longer. `start.sh` waits until the server answers
-and prints the KV pool:
+The first start pulls `vllm/vllm-openai:qwen4-x86_64-cu132`, builds the NVFP4 patch
+(`patches/apply_nvfp4_patch.sh`), and compiles the four sm_86 native extensions inside Docker
+(`patches/build_sm86_kernels.sh`, ~12 s, no host `nvcc` needed). `start.sh` waits until the server answers and prints
+the KV pool:
 
 ```
-ready after 161 s: http://127.0.0.1:8000/v1, model Qwen4-35B-A3B-GPTQ-Int4, GPU KV cache size: 814,432 tokens
+ready after 141 s: http://127.0.0.1:8000/v1, model Qwen4-35B-A3B-GPTQ-Int4, GPU KV cache size: 895,027 tokens
 ```
 
 ```bash
@@ -117,6 +129,27 @@ A download made before `main` moved to group 32 (December 2026) is `g128`. Serve
 `CKPT=g128 MODEL_DIR=~/models/Qwen4-35B-A3B-GPTQ-Int4 ./start.sh`. `start.sh` reads the group size in the folder and
 stops if it is not the build `CKPT` names.
 
+### Updating a download made before 2026-12-08
+
+Until 2026-12-08 every branch declared `qwen4_exp` (the name vLLM 0.34.0 knew) and carried a `tokenizer.json` that
+transformers had re-written. With that model type transformers builds its Qwen3.5 tokenizer, which splits some words
+differently from Qwen4's own (" สัปดาห์": 3 tokens instead of 1; 19 of 6,276 test texts differ). The branches now
+carry Qwen's layout: its `config.json` (+ our `quantization_config`), tiktoken tokenizer, chat encoder and processor as
+remote code, and `tokenizer-compat/`. The weights are unchanged, so update in place:
+
+```bash
+# main or g128 (small files only, weights unchanged)
+hf download palmfuture/Qwen4-35B-A3B-GPTQ-Int4 --revision main --local-dir <your folder> --exclude "*.safetensors"
+rm -f <your folder>/{tokenizer.json,vocab.json,merges.txt,chat_template.jinja}
+
+# g32-th (small files + updated production h1 lm_head shard, 4.0 GB)
+hf download palmfuture/Qwen4-35B-A3B-GPTQ-Int4 --revision g32-th --local-dir <your folder> --exclude "*.safetensors"
+hf download palmfuture/Qwen4-35B-A3B-GPTQ-Int4 --revision g32-th --local-dir <your folder> model-00004-of-00009.safetensors
+rm -f <your folder>/{tokenizer.json,vocab.json,merges.txt,chat_template.jinja}
+```
+
+`start.sh` stops with these two commands when it finds the old layout.
+
 ### Options
 
 All are environment variables of `start.sh` (see its header):
@@ -127,13 +160,18 @@ All are environment variables of `start.sh` (see its header):
 | `MODEL_DIR` | `~/models/Qwen4-35B-A3B-GPTQ-Int4-$CKPT` | `DOWNLOAD=1` fetches the `CKPT` branch if missing |
 | `PORT`, `NAME`, `SERVED` | `8000`, `qwen4`, `Qwen4-35B-A3B-GPTQ-Int4` | |
 | `GPUS` | `0,1,2,3` | tensor parallel size = number of cards |
-| `MTP` | `1` | `0`: bigger KV pool, ~30% slower at 1 request; `3` was slower than `1` under load |
+| `MTP` | `ak` | `ak`: zero-sync Adaptive `k=1..3` (`code->k3 235 tok/s`, `en->k2/k1`, `th/8-st->k1`); `1`/`2`/`3`: fixed `k`; `0`: off |
+| `SM86_W8` | `1` | on-the-fly sm_86 INT8 g128 kernels (`HC`, `GDN`, `QSA`, `lm_head`, `MTP`) + C++ PLE reader + fused MTP argmax (`build_sm86_kernels.sh`); `0` reverts to BF16 dense |
+| `SM_ARCH` | `sm_86` | CUDA arch passed to `nvcc` by `patches/build_sm86_kernels.sh` |
 | `MAX_LEN`, `MAX_SEQS` | `500000`, `8` | |
-| `KV` | `nvfp4` | Qwen4's NVFP4 KV cache (see [NVFP4 KV cache](#nvfp4-kv-cache)). `fp8` / `auto` (BF16) run stock `vllm/vllm-openai:v0.34.0`: fully tested with `g128`; `main` loads and answers there too (MTP on, pool 527,484) |
-| `CHUNK`, `UTIL` | `1104`, `0.965` (`fp8`: `1024`, `0.94`) | tested together with the prefill graphs |
-| `PREFILL_GRAPHS` | `1,2,4,…,1024,1088,1104` (`fp8`: `none`) | prefill CUDA graph sizes; `none` turns them off |
-| `EMB_HOST` | `1` (`fp8`: `0`) | token embedding in pinned host memory |
-| `SAMPLING` | `{"temperature":0.7,"top_p":0.8,"top_k":20}` | for requests that send none; `none` keeps the checkpoint's 1.0 / 0.95 / 20 |
+| `KV` | `nvfp4` | Qwen4's NVFP4 KV cache (see [NVFP4 KV cache](#nvfp4-kv-cache)). `fp8` / `auto` (BF16) run on the same image without the NVFP4 patch |
+| `CHUNK`, `UTIL` | `1104`, `0.875` (`SM86_W8=0`: `0.965`) | with `ESTIMATE_CUDAGRAPHS=0`, `0.875` gives `895K` KV and `224-332 MiB` free VRAM after 490K peak |
+| `PREFILL_GRAPHS` | `1,2,4,8,16,32,64,128,272,544,1088,1104` (`fp8`: `none`) | 12 trimmed prefill CUDA graph buckets aligned with `LP_THRESH=272`; `none` turns them off |
+| `LP_THRESH` | `272` (`fp8`: `0`) | `--long-prefill-token-threshold` for smooth decode/prefill interleaving (`2.0x` decode during 100K prefill, `-52%` max stall) |
+| `EMB_HOST` | `1` | token embedding (`0.24 GiB/card`) in pinned host memory (UVA) |
+| `LOOPGUARD` | `1` | thinking sampling defaults (`1.0/0.95/20`) + repetition loop guard (`32-320` tok x 4 -> `finish_reason: repetition`) |
+| `THAI_GUARD` | `g32-th`: `1`, `main`/`g128`: `0` | `ThaiGuardV2` (v2.1) logits processor (`strict_thai` vs `tech_thai`, code-prefix guard, off inside `<think>`/`<tool_call>`) |
+| `SAMPLING` | `{"temperature":0.7,"top_p":0.8,"top_k":20}` | non-thinking default for requests that send none; `none` keeps the checkpoint's `1.0 / 0.95 / 20` |
 | `VISION` | `1` | `0` frees a little memory |
 | `P2P` | `1` | NCCL over PCIe peer-to-peer. GeForce drivers block P2P; `P2P_LIBCUDA=<dir>` mounts a P2P-enabled `libcuda.so.1`. Without P2P set `P2P=0`. |
 | `AR` | `nccl` | `pcie`: FlashInfer's PCIe IPC all-reduce for decode-size batches, +9% at 1 request (needs P2P; builds the patch on first use). Production runs `pcie`. |
@@ -162,7 +200,7 @@ Every one was measured on this box (see [results/](results/README.md)):
 | MTP=1, `index_share_for_mtp_iteration` | +45% at 1 request over no MTP. In `main` / `g32-th` the MTP layer's experts are INT4 (0.28 GiB a card back to the KV cache, draft acceptance unchanged). |
 | `--override-generation-config` 0.7 / 0.8 / 20 | The checkpoint's own default is 1.0 / 0.95 / 20, where 4.6% of Thai stories mixed in other scripts against 0.4% (`g128`). |
 | `--mm-processor-kwargs '{"max_pixels":1048576}'` | Smaller image for vLLM's memory profiling, less memory held for vision. |
-| `--tool-call-parser qwen3_coder --reasoning-parser qwen3` | vLLM has no `qwen4` parsers yet; Qwen4 uses the same `<tool_call>` XML and `<think>` format. |
+| `--trust-remote-code --tool-call-parser qwen4 --reasoning-parser qwen4` | The checkpoint is laid out as Qwen's release: vLLM's Qwen4 image then picks tokenizer mode `qwen4`, i.e. Qwen's tiktoken tokenizer and native chat encoder (remote code from Qwen's repo, no network access), and the `qwen4` parsers read its tool calls and reasoning. |
 
 ## NVFP4 KV cache
 
@@ -217,6 +255,27 @@ Caveats:
   your P2P `libcuda`.
 - The patch is for that image (`sha256:5db74326...`); `apply_nvfp4_patch.sh` warns if the stock files differ.
 
+## Production sm_86 kernels & runtime patches (`SM86_W8=1`)
+
+All source files live in `patches/sm86_kernels/`, `patches/thai_guard_v2.py`, and `patches/chat_protocol.py`.
+`start.sh` compiles the four native extensions inside `vllm/vllm-openai:qwen4-x86_64-cu132` into `patches/build/sm86_kernels/`
+on first use (`patches/build_sm86_kernels.sh`, no host CUDA toolkit required). No checkpoint weights on disk are modified.
+
+- **`hc_w8/` (`hc_w8_sm86_cuda.cu`, `hc_w8_sm86.py`, `hyperconnection_w8.py`):** On-the-fly INT8 g128 quantization +
+  fused sm_86 CUDA decode kernels (`W8_down_inject + silu`, `W8_up + sigmoid + 4-stream mean`), Triton `tl.dot` for
+  medium batches, and `dequant + cuBLAS` for large prefill (`M>=200`). Frees `0.32 GiB/GPU`.
+- **`w8a16/` (`w8a16_sm86_cuda.cu`, `w8a16_sm86.py`, `qwen4_model_w8.py`):** Universal sm_86 W8A16 INT8 g128 attached
+  to GDN linear attention (`60` layers), QSA self-attention (`20` layers), and `lm_head`, plus the `embed_tokens` host
+  offload hook (`EMB_HOST=1`). Frees an additional `0.42 GiB/GPU` (`-0.74 GiB/GPU` total) with only `+0.0012` KL delta.
+- **`ple_fast/` (`ple_fast_pread.cpp`, `ngram_embedding_fast.py`):** Multi-threaded C++ `pread` pool (`PLE_FAST_THREADS=4`)
+  replacing single-threaded Python disk reads for the 20B PLE n-gram table (`3.4x-6.9x` faster table reads).
+- **`mtp_sm86/` (`mtp_sm86_cuda.cu`, `mtp_sm86.py`, `mtp_w8.py`, `adaptive_k_scheduler.py`, `scheduler_adaptive_k.py`):**
+  W8A16 on MTP dense projections, zero-expf fused `ArgmaxOnly` sm_86 CUDA `lm_head` (`M<=2`) + Triton W8A16 local max
+  (`M>=3`) reducing TP=4 `all_gather` traffic by 62,080x (8 bytes/token), plus a zero-sync per-request geometric-EMA
+  Adaptive `k=1..3` scheduler that stays on full CUDA graphs.
+- **`thai_guard_v2.py` & `chat_protocol.py`:** `ThaiGuardV2` (v2.1) logits processor (`THAI_GUARD=1`, default for
+  `CKPT=g32-th`) and server-side thinking sampling defaults + repetition loop guard (`LOOPGUARD=1`).
+
 ## Known limits
 
 - There is no `model-00002-of-0000N.safetensors` in any branch, and that's intentional: `model.safetensors.index.json`
@@ -234,8 +293,8 @@ Caveats:
 - The PCIe IPC all-reduce (`AR=pcie`) spins without a timeout: a hang leaves the container "Up". Tuning a
   1024-token prefill workspace hung on our cards, so `start.sh` uses it for decode-size batches only.
 - Tested only on RTX 3060 with `vllm/vllm-openai:qwen4-x86_64-cu132`
-  (`sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae`) and, for `KV=fp8`,
-  `vllm/vllm-openai:v0.34.0` (`sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`).
+  (`sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae`). Stock vLLM 0.34.0 does not load
+  Qwen's layout (`qwen4_moe`); the 2026-12-04 measurements with it are kept in results/ for reference.
 
 ## Related
 
